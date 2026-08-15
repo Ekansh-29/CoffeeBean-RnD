@@ -16,7 +16,7 @@ runs/
 datasets/
 
 # Trained models / weights
-models/*.pt
+models/
 models/*.onnx
 *.pt
 *.onnx
