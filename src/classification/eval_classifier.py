@@ -8,9 +8,11 @@ or propped up by the easy ones (red/green) while the harder ones
 (dark_brown_cherry, low_visibility_unsure) quietly underperform.
 
 Run from the project root, after train_classifier.py:
-    python3 src/classification/eval_classifier.py
+    python src/classification/eval_classifier.py              # v2 (default)
+    python src/classification/eval_classifier.py --weights runs/classification/ripeness_mobilenet_v3_small_4class/best.pt   # v1, for comparison
 """
 
+import argparse
 from collections import Counter
 from pathlib import Path
 
@@ -20,12 +22,17 @@ from torchvision import datasets, transforms
 from torchvision.models import mobilenet_v3_small
 
 CROPS_ROOT = Path("datasets/croppie_coffee_ug/crops_4class")
-WEIGHTS = Path("runs/classification/ripeness_mobilenet_v3_small_4class/best.pt")
+WEIGHTS = Path("runs/classification/ripeness_mobilenet_v3_small_4class_v2/best.pt")
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--weights", default=str(WEIGHTS))
+    args = parser.parse_args()
+
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    ckpt = torch.load(WEIGHTS, map_location=device)
+    print(f"weights: {args.weights}")
+    ckpt = torch.load(args.weights, map_location=device)
     idx_to_class = ckpt["idx_to_class"]
     img_size = ckpt["img_size"]
     num_classes = len(idx_to_class)

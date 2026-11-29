@@ -1,0 +1,368 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{positioning,arrows.meta}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+\definecolor{ourblue}{HTML}{2F6A8C}
+\definecolor{ourorange}{HTML}{D9752F}
+
+\begin{document}
+
+\title{Video-Based Detection, Ripeness Classification and Tracking of Coffee Cherries for Harvest Estimation\\
+\large R\&D Progress Report}
+
+\author{\IEEEauthorblockN{Ekansh Shrivastava (EC24BT027) \quad Love Ratnawat}
+\IEEEauthorblockA{Department of Electrical, Electronics and Communication Engineering\\
+Indian Institute of Technology Dharwad, India}
+\IEEEauthorblockA{\textit{Guide:} Dr.\ Shashaank Aswatha Mattur}}
+
+\maketitle
+
+\begin{abstract}
+Estimating a coffee harvest requires knowing both how many cherries a plant carries and how many of them are ripe. We present a video pipeline that finds every coffee cherry in a frame, classifies its ripening stage (green, yellow, red or dark brown), tracks it across frames so that it is counted once, and reports the total count and ripeness split. A single YOLO11n detector trained to detect and classify five classes at once reached only 54.6\% recall on the Croppie coffee dataset. Analysis showed that colour decisions were degrading detection itself, so we decoupled the task into a class-agnostic YOLO26 ``finder'' and a MobileNetV3-Small ripeness classifier operating on cropped detections. The finder raised recall to 84.2\% (YOLO26n) and 87.4\% (YOLO26s); the four-class classifier reaches 85.9\% accuracy with its errors confined to adjacent ripening stages. Regularisation and augmentation removed classifier memorisation (train--validation gap 13$\rightarrow$7 points), and drone-oriented augmentation raised worst-case recall on artificially degraded images from 54.2\% to 66.8\%. On real 4K video, the TrackTrack tracker held identities far better than ByteTrack (119 vs.\ 229 counted cherries), while the ripeness split stayed stable across trackers. We also report speed measurements, negative results and the limitations that remain.
+\end{abstract}
+
+\begin{IEEEkeywords}
+coffee, fruit counting, object detection, YOLO, multi-object tracking, ripeness classification, data augmentation, precision agriculture
+\end{IEEEkeywords}
+
+%=====================================================================
+\section{Introduction}
+Coffee is harvested by hand, and the right time to pick depends on how many cherries on a plant are ripe. Today this is estimated by walking the rows and judging by eye, which is slow and subjective. A short video taken with a phone, or in future by a drone, is cheap to collect; the question this project asks is whether a computer-vision pipeline can turn such a video into a cherry count and a ripeness split.
+
+The task has four parts: (i) \emph{find} every cherry in each frame, (ii) \emph{judge} its ripening stage, (iii) \emph{track} it across frames so that a cherry seen in many frames is counted once, and (iv) \emph{tally} the unique cherries per stage. We keep the dataset's real colour stages rather than collapsing them into ripe/unripe, so the output can serve finer harvest decisions.
+
+This report documents the work from the first baseline to a complete, tested pipeline. Our main contributions are:
+\begin{itemize}
+\item A diagnosis showing that a single detect-and-classify model loses recall because hard colour classes interfere with localisation, and a decoupled finder/classifier design that raises recall from 54.6\% to 87.4\%.
+\item A ripeness classifier that treats the dataset's ``low visibility'' label as missing information rather than a class, and instead flags low-confidence predictions as \emph{uncertain}.
+\item Controlled studies of model size, regularisation and data augmentation, including a drone-style robustness benchmark built from the validation set.
+\item An end-to-end evaluation on real 4K video: tracker comparison, uncertainty-threshold analysis and speed measurements.
+\end{itemize}
+
+Section~\ref{sec:related} reviews related work, Section~\ref{sec:data} the dataset, Section~\ref{sec:baseline} the baseline, Section~\ref{sec:method} the pipeline, and Sections~\ref{sec:setup}--\ref{sec:results} the experiments. Sections~\ref{sec:discussion}--\ref{sec:conclusion} discuss findings, progress, limitations and next steps.
+
+%=====================================================================
+\section{Related Work}\label{sec:related}
+\textbf{Coffee fruit analysis.} Ramos \emph{et al.}~\cite{ramos2017coffee} counted coffee fruits on branches from images with classical computer vision. Bazame \emph{et al.}~\cite{bazame2021coffee} used deep detection to classify and map coffee fruits by maturity during mechanised harvest, and Eron \emph{et al.}~\cite{eron2023coffee} surveyed vision-based monitoring for sustainable coffee production. These works operate on images or harvested fruit; our focus is counting on the plant from video, where the same fruit appears in many frames.
+
+\textbf{Object detection.} YOLO~\cite{redmon2016yolo} established single-stage real-time detection, and later versions added training techniques such as mosaic augmentation~\cite{bochkovskiy2020yolov4}. Most YOLO versions use non-maximum suppression (NMS) to remove overlapping boxes, which can also remove genuinely overlapping objects. YOLOv10~\cite{wang2024yolov10} introduced NMS-free end-to-end detection, and YOLO26~\cite{sapkota2025yolo26,jocher2026yolo26} adopts NMS-free inference together with a small-target-aware label assignment, both relevant to dense cherry clusters. We use the Ultralytics implementation~\cite{ultralytics}. Detection quality is measured with the COCO-style mAP~\cite{lin2014coco}.
+
+\textbf{Fruit counting with tracking.} Counting from video requires associating detections over time. Liu \emph{et al.}~\cite{liu2019fruitcount} combined detection, tracking and mapping for orchard fruit counting, and Yang \emph{et al.}~\cite{yang2024apple} paired a YOLO detector with a SORT-style tracker for apple counting. Classical online trackers include SORT~\cite{bewley2016sort} and ByteTrack~\cite{zhang2022bytetrack}, which also associates low-score detections. TrackTrack~\cite{shim2025tracktrack} focuses association on tracks rather than single detections and targets crowded, occluded scenes.
+
+\textbf{Lightweight classification and regularisation.} MobileNetV3~\cite{howard2019mobilenetv3} is designed for efficient on-device inference; we fine-tune its ImageNet~\cite{deng2009imagenet} weights. To curb overfitting we use label smoothing~\cite{szegedy2016rethinking}, dropout~\cite{srivastava2014dropout}, decoupled weight decay~\cite{loshchilov2019adamw} and data augmentation~\cite{shorten2019augmentation} including random erasing~\cite{zhong2020erasing}, with Albumentations~\cite{buslaev2020albumentations} for detector-side transforms.
+
+%=====================================================================
+\section{Dataset}\label{sec:data}
+We use the Croppie coffee Uganda dataset~\cite{croppie2024}, collected on smallholder farms with smartphones by Alliance Bioversity \& CIAT and Producers Direct. The 633 original photos (about 61{,}050 boxes) are released as $480\times640$ tiles: 5{,}836 training and 2{,}497 validation images. Every cherry longer than 10\,mm is boxed and labelled with one of five classes (Table~\ref{tab:data}). Four are ripening stages; the fifth, \emph{low visibility/unsure}, is the annotators' label for cherries they could not judge. The validation set is never used for training and serves as our test set.
+
+For the classifier we cut every labelled box out of the images with 10\% padding, discarding boxes under 10\,px, and sample at most 3{,}000 training and 900 validation crops per class (fixed seed).
+
+\begin{table}[t]
+\caption{Classes and classifier crops (train / validation)}
+\label{tab:data}
+\centering
+\begin{tabular}{@{}llrr@{}}
+\toprule
+Class & Meaning & Train & Val \\
+\midrule
+green\_cherry & unripe & 2{,}688 & 822 \\
+yellow\_cherry & turning & 2{,}675 & 822 \\
+red\_cherry & ripe & 2{,}844 & 842 \\
+dark\_brown\_cherry & overripe / drying & 2{,}585 & 820 \\
+low\_visibility\_unsure & ``could not tell'' & 403 & 205 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Baseline and Diagnosis}\label{sec:baseline}
+Our starting point was the direct approach: one YOLO11n model detecting all five classes, trained for 50 epochs at $640$\,px. It reached 80.8\% precision, \textbf{54.6\% recall}, 58.9\% mAP50 and 41.6\% mAP50-95, i.e.\ it missed almost half the cherries.
+
+Per-class results showed the loss was not uniform. Red and green cherries were found about 85--90\% of the time and yellow about 65\%, but dark brown only about 54\%---these cherries resemble bark and dead leaves---and low visibility about 3\%, since it is not a consistent visual category. Requiring one network to localise cherries \emph{and} make fine colour decisions meant that the hard colour cases suppressed detections altogether. This motivated separating the two decisions.
+
+%=====================================================================
+\section{Proposed Pipeline}\label{sec:method}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=0.4cm,
+  box/.style={draw=black!70, rounded corners=2pt, align=center, font=\footnotesize, minimum height=1.15cm, text width=1.95cm, fill=black!3},
+  key/.style={box, draw=ourorange, line width=0.9pt, fill=ourorange!8},
+  arr/.style={-{Stealth[length=2mm]}, line width=0.6pt}]
+\node[box] (frame) {Video frame\\(4K, 30 fps)};
+\node[key, right=of frame] (finder) {\textbf{Finder}\\YOLO26s, 1 class\\``cherry?''};
+\node[key, right=of finder] (track) {\textbf{Tracker}\\TrackTrack\\stable IDs};
+\node[box, right=of track] (crop) {Crop each box\\(in memory)};
+\node[key, right=of crop] (cls) {\textbf{Classifier}\\MobileNetV3-S\\4 stages};
+\node[box, right=of cls] (gate) {Confidence\\gate $\tau{=}0.5$\\$\rightarrow$ uncertain};
+\node[box, right=of gate] (vote) {Per-ID vote\\$\rightarrow$ count and\\ripeness split};
+\draw[arr] (frame) -- (finder);
+\draw[arr] (finder) -- (track);
+\draw[arr] (track) -- (crop);
+\draw[arr] (crop) -- (cls);
+\draw[arr] (cls) -- (gate);
+\draw[arr] (gate) -- (vote);
+\end{tikzpicture}
+\caption{The pipeline. A colour-blind finder detects cherries, the tracker assigns each a persistent ID, each detection is cropped and classified, low-confidence predictions vote ``uncertain'', and each ID's votes over all frames decide its final stage.}
+\label{fig:pipeline}
+\end{figure*}
+
+\subsection{Overview}
+Fig.~\ref{fig:pipeline} shows the pipeline. Each frame is processed once; crops are taken in memory, so nothing is stored between stages.
+
+\subsection{Class-agnostic finder}
+All five labels are mapped to a single class, \emph{coffee cherry}, and a YOLO26 detector~\cite{jocher2026yolo26} pretrained on COCO is fine-tuned to answer only ``is this a cherry?''. Training uses 50 epochs, $640$\,px input, batch 16 and early-stopping patience 10, identical for all variants so that comparisons isolate one factor. We trained nano (YOLO26n) and small (YOLO26s) models. Images for the relabelled dataset are hardlinked rather than copied; folder-level links were silently resolved to the original five-class labels by the training framework, which we found and fixed during development.
+
+\textbf{Drone augmentation.} On top of the Ultralytics defaults (mosaic, horizontal flips, scale $\pm$50\%, translation, HSV jitter), the drone variant adds vertical flips ($p{=}0.5$), rotation up to $\pm15^\circ$, motion blur (3--9\,px, $p{=}0.2$), brightness/contrast changes ($\pm$0.2, $p{=}0.2$) and JPEG compression (quality 50--95, $p{=}0.2$). Rotation is kept moderate because rotating an image loosens axis-aligned boxes.
+
+\subsection{Ripeness classifier}
+A MobileNetV3-Small~\cite{howard2019mobilenetv3} with ImageNet weights is fine-tuned on $96\times96$ crops with class-weighted cross-entropy. We drop the low-visibility class (Section~\ref{sec:res-cls}) and train on four stages. Version~1 (v1) used Adam (lr $10^{-3}$, cosine schedule, 20 epochs) with flips, $\pm15^\circ$ rotation and colour jitter. Version~2 (v2) addresses overfitting with: stronger augmentation (random resized crop of 70--100\% area, horizontal and vertical flips, $\pm20^\circ$ rotation, brightness/contrast jitter, random erasing~\cite{zhong2020erasing} with $p{=}0.25$ to mimic occluding leaves); label smoothing 0.1~\cite{szegedy2016rethinking}; dropout raised from 0.2 to 0.4~\cite{srivastava2014dropout}; AdamW~\cite{loshchilov2019adamw} with weight decay $10^{-2}$; a lower learning rate for pretrained layers ($3\times10^{-4}$) than for the new head ($10^{-3}$); and early stopping (patience 8, at most 40 epochs). Hue is never jittered, because colour is the label.
+
+\subsection{Tracking and voting}
+TrackTrack~\cite{shim2025tracktrack} links detections across frames with Ultralytics' default settings: detections above 0.6 are matched first and those down to 0.25 in a second stage, a new ID needs confidence 0.7 and three frames, a lost ID is kept for 30 frames (1\,s at 30\,fps), and sparse optical flow compensates camera motion.
+
+For an ID $k$ observed in frames $t\in\mathcal{T}_k$, let $p_t$ be the classifier's softmax output and $m_t=\max_c p_t(c)$. Each frame casts one weighted vote:
+\begin{equation}
+(\hat{c}_t, w_t) =
+\begin{cases}
+(\arg\max_c p_t(c),\; m_t) & \text{if } m_t \ge \tau,\\
+(\text{uncertain},\; 1-m_t) & \text{otherwise,}
+\end{cases}
+\end{equation}
+and the final label is $c_k^\ast=\arg\max_c \sum_{t\in\mathcal{T}_k} w_t\,[\hat{c}_t=c]$ with $\tau=0.5$. The tally counts IDs per label. Voting means one blurred or occluded frame cannot decide a cherry's stage, and the uncertain bucket replaces the unreliable low-visibility class with the model's own confidence.
+
+\subsection{Speed options}
+For deployment the pipeline can classify each ID only every $N$-th frame it is seen (new IDs are always classified at once), stop classifying an ID after a fixed number of votes, run on CPU, use smaller input sizes, and load ONNX-exported~\cite{onnxruntime} finders. It reports a per-stage timing breakdown.
+
+%=====================================================================
+\section{Experimental Setup}\label{sec:setup}
+All training ran on a laptop with an AMD Ryzen~9 8945H CPU and an NVIDIA GPU (CUDA 13.0) using PyTorch~\cite{paszke2019pytorch} 2.13 and Ultralytics 8.4.120~\cite{ultralytics}. Detection is evaluated on the 2{,}497 validation images with precision, recall, mAP50 and mAP50-95~\cite{lin2014coco}; recall is our primary metric because missed cherries directly reduce the count. The classifier is evaluated on the 3{,}306 validation crops of the four stages. Video experiments use our own test clip: $3840\times2160$, 30\,fps, 172 frames ($\approx$5.7\,s) of a coffee branch with green and red cherries.
+
+%=====================================================================
+\section{Results}\label{sec:results}
+
+\subsection{Finder}
+Table~\ref{tab:finder} compares the detectors. Removing colour from the finder's task raised recall by about 30 points with the same data and training budget, confirming the diagnosis of Section~\ref{sec:baseline}. YOLO26s improves every accuracy metric over YOLO26n, most in box tightness (mAP50-95, $+3.6$), at four times the model size; it misses roughly one cherry in eight instead of one in six. The drone-augmented YOLO26s is slightly worse on the clean validation set, which is expected and examined in Section~\ref{sec:res-rob}.
+
+\begin{table}[t]
+\caption{Detection results on the validation set (\%)}
+\label{tab:finder}
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Model & P & R & mAP50 & mAP50-95 & MB \\
+\midrule
+YOLO11n, 5 classes (baseline) & 80.8 & 54.6 & 58.9 & 41.6 & -- \\
+YOLO26n finder & 93.7 & 84.2 & 91.1 & 65.6 & 5.4 \\
+YOLO26s finder & \textbf{94.7} & \textbf{87.4} & \textbf{93.1} & \textbf{69.2} & 20.3 \\
+YOLO26s finder, drone aug. & 94.4 & 86.6 & 92.7 & 67.8 & 20.3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Ripeness classifier}\label{sec:res-cls}
+With all five classes the classifier reached 82.3\%; the low-visibility class was the outlier at 58.0\% against 78.5--86.5\% for the real stages. Because this label encodes the annotators' uncertainty rather than an appearance, we removed it, giving 85.9\% on four stages (Table~\ref{tab:cls}).
+
+v1 reached 99\% training accuracy while validation accuracy stalled at 86\% and validation loss rose from 0.40 to 0.62, a clear sign of memorisation. v2 keeps the same 85.9\% accuracy but reduces the train--validation gap from 13 to 7 points, holds validation loss flat at 0.43, and raises the weakest class from 81.1\% to 84.0\%. Its confidence values are therefore more trustworthy, which the uncertainty gate depends on. Almost all errors fall between adjacent ripening stages (green$\rightarrow$yellow 94, red$\rightarrow$dark brown 73, dark brown$\rightarrow$red 58 of $\approx$820 crops each); a two-stage jump such as green$\rightarrow$dark brown occurred only 12 times. We attribute the $\approx$86\% ceiling, shared by both versions, to genuinely ambiguous neighbouring stages and the small $96\times96$ input.
+
+\begin{table}[t]
+\caption{Classifier accuracy per stage (\%), four classes}
+\label{tab:cls}
+\centering
+\begin{tabular}{@{}lrrl@{}}
+\toprule
+True stage & v1 & v2 & v2 most confused with \\
+\midrule
+Green & 87.2 & 86.4 & yellow \\
+Yellow & 81.1 & 85.2 & green \\
+Red & 88.2 & 84.0 & dark brown \\
+Dark brown & 87.1 & 88.2 & red \\
+\midrule
+Overall & 85.9 & 85.9 & \\
+Train--val gap & 13 pts & 7 pts & \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Effect of data augmentation}
+To isolate augmentation we retrained v2 three times, changing only the training transforms (Table~\ref{tab:aug}, Fig.~\ref{fig:curves}). Without augmentation the model memorises the training set (100\% training accuracy). Strong augmentation keeps training accuracy at 93\% while validation accuracy is equal or slightly higher. The accuracy differences ($<$1 point) are within run-to-run variation, so we do not claim an accuracy gain; the measurable benefit is the removal of memorisation.
+
+\begin{table}[t]
+\caption{Classifier augmentation ablation (all else fixed)}
+\label{tab:aug}
+\centering
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Augmentation & Val acc. (\%) & Final train acc. (\%) & Epochs \\
+\midrule
+None & 85.2 & 100.0 & 36 \\
+Basic (v1 set) & 85.6 & 96.2 & 16 \\
+Strong (v2) & \textbf{85.9} & 92.9 & 28 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/curves.pdf}
+\caption{Classifier accuracy per epoch without (left) and with strong augmentation (right). Without augmentation the training curve reaches 100\% while validation stays near 85\%.}
+\label{fig:curves}
+\end{figure}
+
+\subsection{Robustness to drone-style degradation}\label{sec:res-rob}
+The clean validation photos are sharp and upright, so they can show the cost of drone augmentation but not its benefit. We therefore built damaged copies of all 2{,}497 validation images: motion blur (7--15\,px, random direction), vertical flip plus rotation of up to $\pm20^\circ$, JPEG quality 25--45, brightness/contrast changes, and all four combined (Fig.~\ref{fig:robexamples}). Damage is deterministic per image so every model sees identical inputs, and is deliberately harsher than the training augmentation. For rotation, each box is replaced by the bounding box of its rotated inscribed ellipse, which fits round cherries tightly.
+
+Fig.~\ref{fig:robust} shows recall. Drone augmentation costs 0.8 points on clean images but gains 6.1 points under motion blur and \textbf{12.6 points in the combined worst case} (66.8\% vs.\ 54.2\%); mAP50-95 under combined damage rises from 33.5\% to 41.4\%. Compression and lighting are a tie, as the default augmentation already covers them. Notably, nano and small differ by under 1 point under combined damage: model size did not buy robustness, augmentation did. The drone-augmented YOLO26s is therefore the pipeline's default finder.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/robustness.pdf}
+\caption{Finder recall on clean and degraded copies of the validation set.}
+\label{fig:robust}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.85\columnwidth]{figs/robust_examples.jpg}
+\caption{One validation image with ground-truth boxes: clean, motion blur, tilt+flip (top); compression, lighting, combined (bottom).}
+\label{fig:robexamples}
+\end{figure}
+
+\subsection{Tracker comparison on real video}
+Without ground truth for the clip, we compare trackers by their counts and by how long identities survive (Table~\ref{tab:track}). ByteTrack~\cite{zhang2022bytetrack} counted 229 cherries, nearly double, with 20\% of its IDs lasting fewer than five frames and a median ID life of 50 of 172 frames: it repeatedly loses cherries and recounts them. TrackTrack held a median ID for 109 frames and counted 119. A TrackTrack variant tuned for partly hidden cherries (new-track and high thresholds 0.5, relaxed re-matching of lost tracks) counted 132 with no short-lived IDs but shorter median life; without a hand count we cannot tell whether its 13 extra cherries are real or repeated, so stock TrackTrack remains the default and we report the count as a range. Importantly, the ripeness split is stable across all trackers (green 66--69\%, red 25--28\%).
+
+\begin{table}[t]
+\caption{Trackers on the 172-frame test clip}
+\label{tab:track}
+\centering
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Tracker & Count & Green & Red & IDs $<$5 fr. & Median life \\
+\midrule
+TrackTrack (stock) & 119 & 79 & 33 & 4\% & 109 fr. \\
+TrackTrack (tuned) & 132 & 90 & 34 & 0\% & 89 fr. \\
+ByteTrack & 229 & 158 & 57 & 20\% & 50 fr. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{End-to-end result}
+Fig.~\ref{fig:frame} shows one frame of the test clip processed by the full pipeline. Over the clip the pipeline counted 121 unique cherries on the laptop GPU: 82 green (68\%), 34 red (28\%) and 5 uncertain (4\%); no yellow or dark brown cherries were present. (The comparison in Table~\ref{tab:track} was run on a different machine on CPU and gave 119; small numerical differences change a few tracker decisions.) In harvest terms, roughly a quarter of the visible cherries were ready to pick.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/frame_boxes.jpg}
+\caption{A frame of the 4K test clip. Box colour shows the classifier's decision: green, red, or grey for uncertain.}
+\label{fig:frame}
+\end{figure}
+
+\subsection{Uncertainty threshold}
+We recorded all 12{,}486 single-frame predictions for the clip and replayed the tally at several thresholds (Table~\ref{tab:tau}). 63.8\% of predictions had confidence $\ge$0.8 and 6.6\% fell below 0.5. At $\tau\le0.4$, cherries mid-way between stages are forced into yellow or dark brown; at $\tau=0.7$, 14\% of cherries are flagged, including clearly red and green ones. Visual inspection showed that the seven cherries flagged at $\tau=0.5$ are genuinely ambiguous: cherries turning from green to red, a very dark cherry in shadow, and boxes containing two overlapping cherries. We keep $\tau=0.5$.
+
+\begin{table}[t]
+\caption{Final labels for 119 tracked cherries vs.\ threshold $\tau$}
+\label{tab:tau}
+\centering
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+$\tau$ & Green & Red & Yellow/brown & Uncertain \\
+\midrule
+0.3 & 81 & 34 & 4 & 0 (0\%) \\
+0.4 & 81 & 33 & 4 & 1 (1\%) \\
+\textbf{0.5} & 79 & 33 & 0 & 7 (6\%) \\
+0.6 & 79 & 32 & 0 & 8 (7\%) \\
+0.7 & 74 & 28 & 0 & 17 (14\%) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Speed}
+Drone deployment is a long-term goal rather than the focus of this phase, but we measured speed to know where to start (Table~\ref{tab:speed}). On the 4K clip the full pipeline ran at 7.3\,fps on GPU; classifying each ID only every third frame gave 9.2\,fps (+26\%) with an \emph{identical} count and split, since votes are spread over many frames. CPU-only operation reached 6.0\,fps with identical results. For the finder alone, ONNX export ran 24\% faster than PyTorch on CPU at equal accuracy. Static INT8 quantisation~\cite{jacob2018quantization} halved the model size but was about twice as \emph{slow} on this CPU and lost 4--8 points of mAP50-95, so it is not useful without hardware support. Reducing the input to 480\,px saved time but cost about 5 points of recall. The finder alone needs about 16\,ms per image on GPU, whereas finder plus tracking took about 82\,ms per 4K frame, so video decoding and tracking on full-resolution frames dominate the pipeline's run time.
+
+\begin{table}[t]
+\caption{Speed and accuracy of the YOLO26s drone finder}
+\label{tab:speed}
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Setup & Device & ms/img & Recall & mAP50-95 \\
+\midrule
+PyTorch, 640\,px & GPU & 15.9 & 86.6 & 67.8 \\
+PyTorch, 640\,px & CPU & 65.9 & 86.6 & 67.8 \\
+ONNX, 640\,px & CPU & 50.4 & 86.5 & 67.9 \\
+ONNX INT8, 640\,px & CPU & 104.4 & 82.8 & 60.3 \\
+ONNX, 480\,px & CPU & 30.3 & 82.6 & 63.4 \\
+\midrule
+YOLO26n ONNX, 640\,px & CPU & 21.7 & 84.8 & 65.6 \\
+\bottomrule
+\multicolumn{5}{@{}l}{\footnotesize Accuracy on a fixed 500-image validation subset; batch size 1.}
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Discussion}\label{sec:discussion}
+\textbf{Decoupling pays off.} The largest single gain of the project came not from a bigger model but from giving each model one job. A colour-blind finder no longer trades localisation against fine colour distinctions, and the classifier sees a clean crop instead of a cluttered scene.
+
+\textbf{Measure the right thing.} Two results looked negative on the standard validation set but were explained by better tests: drone augmentation lowered clean-image recall slightly yet substantially improved robustness, and classifier regularisation left accuracy unchanged yet removed memorisation and made confidences usable. Equally, INT8 quantisation and augmentation's effect on classifier accuracy are reported as negative or null results.
+
+\textbf{Count vs.\ proportion.} The raw count depends on tracker behaviour (119--229 across trackers, 119--132 across reasonable TrackTrack settings), while the ripeness proportion varied by only a few points. For harvest timing, the proportion is the more reliable output of the current system.
+
+%=====================================================================
+\section{Progress Summary}\label{sec:progress}
+Table~\ref{tab:timeline} lists the milestones. All code, configuration files and results are versioned in the project repository.
+
+\begin{table}[t]
+\caption{Project milestones (2026)}
+\label{tab:timeline}
+\centering
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lp{6.1cm}@{}}
+\toprule
+Date & Milestone \\
+\midrule
+Aug & Dataset analysis; YOLO11n five-class baseline (R 54.6\%) \\
+8 Sep & Per-class diagnosis; finder/classifier design adopted \\
+9 Sep & YOLO26n finder (R 84.2\%); 5- and 4-class classifiers; uncertainty gate; tracking and tally pipeline \\
+29 Sep & Review with guide: move to YOLO26s, improve classifier, consider drone deployment \\
+22 Oct & YOLO26s finder (R 87.4\%); classifier v2 (overfitting fixed) \\
+22 Oct--5 Nov & Augmentation ablation; drone-augmented finder; robustness benchmark \\
+5 Nov & First end-to-end video runs; speed benchmark \\
+6 Nov & Tracker comparison; uncertainty-threshold study; documentation \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Limitations and Future Work}\label{sec:limits}
+\begin{itemize}
+\item \textbf{Count accuracy is not yet validated.} The video count has not been compared with a manual count, so we report a range. Hand-counting a few short clips is the most important next step.
+\item \textbf{Limited video data.} Video results come from a single 5.7\,s clip containing only green and red cherries.
+\item \textbf{Classifier ceiling.} Both classifier versions plateau near 86\%; larger crops (e.g.\ $160\times160$) or a larger backbone may help borderline stages.
+\item \textbf{Domain shift.} Training data come from Ugandan smallholder farms photographed with phones; other varieties, farms, lighting and drone cameras may differ.
+\item \textbf{Deployment.} Running on drone hardware, a drone-augmented nano finder, faster crop preprocessing and processing at lower video resolution remain to be done.
+\end{itemize}
+
+%=====================================================================
+\section{Conclusion}\label{sec:conclusion}
+We built and evaluated a pipeline that turns a video of a coffee plant into a cherry count and ripeness split. Decoupling detection from ripeness classification raised recall from 54.6\% to 87.4\%; the classifier reaches 85.9\% with errors confined to neighbouring stages and honest confidence after regularisation; drone augmentation makes the finder markedly more robust to degraded frames; and TrackTrack counts each cherry once where a simpler tracker nearly doubles the count. The remaining priority is validating the count against manual counts on more videos.
+
+\section*{Acknowledgment}
+We thank our guide, Dr.\ Shashaank Aswatha Mattur, for his direction throughout the project, and the creators of the Croppie dataset (Alliance Bioversity \& CIAT and Producers Direct, supported by GIZ's FAIR Forward initiative) for making their data openly available.
+
+\bibliographystyle{IEEEtran}
+\bibliography{refs}
+
+\end{document}

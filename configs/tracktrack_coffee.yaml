@@ -1,0 +1,46 @@
+# TrackTrack settings tuned for coffee cherries (CoffeeBean-RnD).
+# Copied from Ultralytics' default tracktrack.yaml -- only the 3 lines marked
+# "CHANGED" differ. Everything else is the stock default.
+#
+# Why: half-hidden beans (behind leaves / other beans) usually get finder
+# confidence ~0.4-0.6. With the stock settings a bean needs >= 0.7 to start a
+# new track, so those beans were seen by the finder but never counted.
+#
+# Use it with:
+#   python src/tracking/pipeline.py --video X.mp4 --tracker configs/tracktrack_coffee.yaml
+# Compare against the stock settings (the default, no --tracker flag).
+
+# TrackTrack defaults for mode="track"
+# Multi-cue tracker with HMIoU, iterative assignment, and track-aware initialization
+# Paper: "Focusing on Tracks for Online Multi-Object Tracking" (CVPR 2025)
+# Docs: https://docs.ultralytics.com/modes/track
+
+tracker_type: tracktrack # (str) Tracker backend: tracktrack
+track_high_thresh: 0.5 # CHANGED (stock 0.6) -- (float) High-confidence detection threshold
+track_low_thresh: 0.25 # (float) Low-confidence detection threshold for second stage
+new_track_thresh: 0.5 # CHANGED (stock 0.7) -- let partly hidden beans start a track. (float) Minimum score to start a new track via track-aware initialization (TAI)
+track_buffer: 30 # (int) Frames to keep lost tracks alive
+match_thresh: 0.7 # (float) Initial matching threshold for iterative assignment
+lost_match_thr: 0.9 # CHANGED (stock 0.0 = off) -- turn on looser re-matching for beans that vanish behind leaves. (float) Looser rebind cost gate for still-Lost tracks; 0 disables the relaxed second pass. Raise above match_thresh (e.g. 0.9) for long-occlusion scenes
+
+# Association weights
+iou_weight: 0.5 # (float) Weight for HMIoU distance in cost matrix
+reid_weight: 0.5 # (float) Weight for cosine distance (or HMIoU fallback if no ReID)
+conf_weight: 0.1 # (float) Weight for confidence distance
+angle_weight: 0.05 # (float) Weight for corner angle distance
+
+# Iterative assignment
+penalty_p: 0.2 # (float) Cost penalty for low-confidence detections
+penalty_q: 0.4 # (float) Cost penalty for deleted/recovered detections
+reduce_step: 0.05 # (float) Threshold reduction per iteration
+
+# Track-Aware Initialization (TAI)
+tai_thr: 0.55 # (float) IoU threshold for TAI NMS suppression
+min_track_len: 3 # (int) Minimum history length before track is confirmed
+
+# Camera motion compensation
+gmc_method: sparseOptFlow # (str) GMC method: sparseOptFlow, orb, sift, ecc, none
+
+# ReID
+with_reid: False # (bool) Enable ReID feature matching
+model: auto # (str) ReID model path; 'auto' uses native YOLO features

@@ -31,3 +31,11 @@ results/
 # OS
 .DS_Store
 Thumbs.db
+
+# Videos (test clips and pipeline outputs)
+*.mp4
+*.avi
+*.mov
+
+# Scratch
+_to_delete/
